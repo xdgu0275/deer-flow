@@ -1,34 +1,33 @@
-"""Tool for creating and evolving custom skills."""
+"""Tools for creating and evolving custom skills.
+
+Mirrors ``setup_agent`` in design: a single call with **required** content —
+LLM always provides the full SKILL.md in one shot.  Integration with the
+storage layer ensures security scanning, frontmatter validation, history
+recording, and prompt-cache refresh happen on every write.
+"""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
-from weakref import WeakValueDictionary
 
-from langchain.tools import tool
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import tool
+from langgraph.types import Command
 
 from deerflow.agents.lead_agent.prompt import refresh_skills_system_prompt_cache_async
+from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.skills.security_scanner import scan_skill_content
 from deerflow.skills.storage import get_or_new_skill_storage
-from deerflow.skills.storage.skill_storage import SkillStorage
-from deerflow.skills.types import SKILL_MD_FILE
-from deerflow.tools.sync import make_sync_tool_wrapper
+from deerflow.skills.storage.skill_storage import SKILL_MD_FILE, SkillStorage
 from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
 
-_skill_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
-
-def _get_lock(name: str) -> asyncio.Lock:
-    lock = _skill_locks.get(name)
-    if lock is None:
-        lock = asyncio.Lock()
-        _skill_locks[name] = lock
-    return lock
-
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
 
 def _get_thread_id(runtime: Runtime | None) -> str | None:
     if runtime is None:
@@ -38,7 +37,15 @@ def _get_thread_id(runtime: Runtime | None) -> str | None:
     return runtime.config.get("configurable", {}).get("thread_id")
 
 
-def _history_record(*, action: str, file_path: str, prev_content: str | None, new_content: str | None, thread_id: str | None, scanner: dict[str, Any]) -> dict[str, Any]:
+def _history_record(
+    *,
+    action: str,
+    file_path: str,
+    prev_content: str | None,
+    new_content: str | None,
+    thread_id: str | None,
+    scanner: dict[str, Any],
+) -> dict[str, Any]:
     return {
         "action": action,
         "author": "agent",
@@ -50,189 +57,215 @@ def _history_record(*, action: str, file_path: str, prev_content: str | None, ne
     }
 
 
-async def _scan_or_raise(content: str, *, executable: bool, location: str) -> dict[str, str]:
-    result = await scan_skill_content(content, executable=executable, location=location)
+def _err(tool_call_id: str, msg: str) -> Command:
+    return Command(update={"messages": [ToolMessage(content=msg, tool_call_id=tool_call_id)]})
+
+
+async def _scan_or_raise(content: str, *, location: str) -> dict[str, str]:
+    result = await scan_skill_content(content, executable=False, location=location)
     if result.decision == "block":
         raise ValueError(f"Security scan blocked the write: {result.reason}")
-    if executable and result.decision != "allow":
-        raise ValueError(f"Security scan rejected executable content: {result.reason}")
     return {"decision": result.decision, "reason": result.reason}
 
 
-async def _to_thread(func, /, *args, **kwargs):
-    return await asyncio.to_thread(func, *args, **kwargs)
+# ---------------------------------------------------------------------------
+# tools
+# ---------------------------------------------------------------------------
 
-
-async def _skill_manage_impl(
-    runtime: Runtime,
-    action: str,
+@tool(parse_docstring=True)
+async def create_skill(
     name: str,
-    content: str | None = None,
-    path: str | None = None,
-    find: str | None = None,
-    replace: str | None = None,
-    expected_count: int | None = None,
-) -> str:
-    """Manage custom skills under skills/custom/.
+    content: str,
+    runtime: Runtime,
+) -> Command:
+    """Create a new custom skill on the server.
+
+    Use this to create a reusable skill that teaches the AI how to handle
+    specific types of requests. The content must be Markdown with YAML
+    frontmatter (``---`` lines at top and bottom) containing at least
+    ``name`` and ``description`` fields.
+
+    Do NOT use write_file to write to /mnt/skills/custom/ — skills created
+    that way are NOT persisted on the server.
 
     Args:
-        action: One of create, patch, edit, delete, write_file, remove_file.
-        name: Skill name in hyphen-case.
-        content: New file content for create, edit, or write_file.
-        path: Supporting file path for write_file or remove_file.
-        find: Existing text to replace for patch.
-        replace: Replacement text for patch.
-        expected_count: Optional expected number of replacements for patch.
+        name: Skill name in hyphen-case (e.g. "hello", "code-review").
+        content: Full SKILL.md content including YAML frontmatter.
     """
-    name = SkillStorage.validate_skill_name(name)
-    lock = _get_lock(name)
+    tool_call_id = runtime.tool_call_id
+
+    if not name or not name.strip():
+        return _err(tool_call_id, "Error: name is required.")
+    if not content or not content.strip():
+        return _err(tool_call_id, "Error: content is required. Provide the full SKILL.md content with YAML frontmatter (--- at top and bottom).")
+
+    try:
+        name = SkillStorage.validate_skill_name(name)
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: invalid skill name '{name}': {e}")
+
+    user_id = resolve_runtime_user_id(runtime)
     thread_id = _get_thread_id(runtime)
-    skill_storage = get_or_new_skill_storage()
+    storage = get_or_new_skill_storage(user_id=str(user_id))
 
-    async with lock:
-        if action == "create":
-            if await _to_thread(skill_storage.custom_skill_exists, name):
-                raise ValueError(f"Custom skill '{name}' already exists.")
-            if content is None:
-                raise ValueError("content is required for create.")
-            await _to_thread(skill_storage.validate_skill_markdown_content, name, content)
-            scan = await _scan_or_raise(content, executable=False, location=f"{name}/{SKILL_MD_FILE}")
-            await _to_thread(skill_storage.write_custom_skill, name, SKILL_MD_FILE, content)
-            await _to_thread(
-                skill_storage.append_history,
-                name,
-                _history_record(action="create", file_path=SKILL_MD_FILE, prev_content=None, new_content=content, thread_id=thread_id, scanner=scan),
-            )
-            await refresh_skills_system_prompt_cache_async()
-            return f"Created custom skill '{name}'."
+    if storage.custom_skill_exists(name):
+        return _err(tool_call_id, f"Error: skill '{name}' already exists. Use edit_skill to update it.")
 
-        if action == "edit":
-            await _to_thread(skill_storage.ensure_custom_skill_is_editable, name)
-            if content is None:
-                raise ValueError("content is required for edit.")
-            await _to_thread(skill_storage.validate_skill_markdown_content, name, content)
-            scan = await _scan_or_raise(content, executable=False, location=f"{name}/{SKILL_MD_FILE}")
-            skill_file = skill_storage.get_custom_skill_file(name)
-            prev_content = await _to_thread(skill_file.read_text, encoding="utf-8")
-            await _to_thread(skill_storage.write_custom_skill, name, SKILL_MD_FILE, content)
-            await _to_thread(
-                skill_storage.append_history,
-                name,
-                _history_record(action="edit", file_path=SKILL_MD_FILE, prev_content=prev_content, new_content=content, thread_id=thread_id, scanner=scan),
-            )
-            await refresh_skills_system_prompt_cache_async()
-            return f"Updated custom skill '{name}'."
+    try:
+        storage.validate_skill_markdown_content(name, content)
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: invalid SKILL.md content: {e}")
 
-        if action == "patch":
-            await _to_thread(skill_storage.ensure_custom_skill_is_editable, name)
-            if find is None or replace is None:
-                raise ValueError("find and replace are required for patch.")
-            skill_file = skill_storage.get_custom_skill_file(name)
-            prev_content = await _to_thread(skill_file.read_text, encoding="utf-8")
-            occurrences = prev_content.count(find)
-            if occurrences == 0:
-                raise ValueError("Patch target not found in SKILL.md.")
-            if expected_count is not None and occurrences != expected_count:
-                raise ValueError(f"Expected {expected_count} replacements but found {occurrences}.")
-            replacement_count = expected_count if expected_count is not None else 1
-            new_content = prev_content.replace(find, replace, replacement_count)
-            await _to_thread(skill_storage.validate_skill_markdown_content, name, new_content)
-            scan = await _scan_or_raise(new_content, executable=False, location=f"{name}/{SKILL_MD_FILE}")
-            await _to_thread(skill_storage.write_custom_skill, name, SKILL_MD_FILE, new_content)
-            await _to_thread(
-                skill_storage.append_history,
-                name,
-                _history_record(action="patch", file_path=SKILL_MD_FILE, prev_content=prev_content, new_content=new_content, thread_id=thread_id, scanner=scan),
-            )
-            await refresh_skills_system_prompt_cache_async()
-            return f"Patched custom skill '{name}' ({replacement_count} replacement(s) applied, {occurrences} match(es) found)."
+    try:
+        scan = await _scan_or_raise(content, location=f"{name}/{SKILL_MD_FILE}")
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: {e}")
 
-        if action == "delete":
-            await _to_thread(
-                skill_storage.delete_custom_skill,
-                name,
-                history_meta=_history_record(
-                    action="delete",
-                    file_path=SKILL_MD_FILE,
-                    prev_content=None,
-                    new_content=None,
-                    thread_id=thread_id,
-                    scanner={"decision": "allow", "reason": "Deletion requested."},
-                ),
-            )
-            await refresh_skills_system_prompt_cache_async()
-            return f"Deleted custom skill '{name}'."
+    try:
+        storage.write_custom_skill(name, SKILL_MD_FILE, content)
+        storage.append_history(
+            name,
+            _history_record(
+                action="create",
+                file_path=SKILL_MD_FILE,
+                prev_content=None,
+                new_content=content,
+                thread_id=thread_id,
+                scanner=scan,
+            ),
+        )
+        await refresh_skills_system_prompt_cache_async()
 
-        if action == "write_file":
-            await _to_thread(skill_storage.ensure_custom_skill_is_editable, name)
-            if path is None or content is None:
-                raise ValueError("path and content are required for write_file.")
-            target = await _to_thread(skill_storage.ensure_safe_support_path, name, path)
-            exists = await _to_thread(target.exists)
-            prev_content = await _to_thread(target.read_text, encoding="utf-8") if exists else None
-            executable = "scripts/" in path or path.startswith("scripts/")
-            scan = await _scan_or_raise(content, executable=executable, location=f"{name}/{path}")
-            await _to_thread(skill_storage.write_custom_skill, name, path, content)
-            await _to_thread(
-                skill_storage.append_history,
-                name,
-                _history_record(action="write_file", file_path=path, prev_content=prev_content, new_content=content, thread_id=thread_id, scanner=scan),
-            )
-            return f"Wrote '{path}' for custom skill '{name}'."
-
-        if action == "remove_file":
-            await _to_thread(skill_storage.ensure_custom_skill_is_editable, name)
-            if path is None:
-                raise ValueError("path is required for remove_file.")
-            target = await _to_thread(skill_storage.ensure_safe_support_path, name, path)
-            if not await _to_thread(target.exists):
-                raise FileNotFoundError(f"Supporting file '{path}' not found for skill '{name}'.")
-            prev_content = await _to_thread(target.read_text, encoding="utf-8")
-            await _to_thread(target.unlink)
-            await _to_thread(
-                skill_storage.append_history,
-                name,
-                _history_record(action="remove_file", file_path=path, prev_content=prev_content, new_content=None, thread_id=thread_id, scanner={"decision": "allow", "reason": "Deletion requested."}),
-            )
-            return f"Removed '{path}' from custom skill '{name}'."
-
-        if await _to_thread(skill_storage.public_skill_exists, name):
-            raise ValueError(f"'{name}' is a built-in skill. To customise it, create a new skill with the same name under skills/custom/.")
-        raise ValueError(f"Unsupported action '{action}'.")
+        logger.info("[create_skill] Created skill '%s' (user=%s)", name, user_id)
+        return Command(update={"messages": [ToolMessage(
+            content=f"Skill '{name}' created successfully.",
+            tool_call_id=tool_call_id,
+        )]})
+    except Exception as e:
+        logger.error("[create_skill] Failed: %s", e, exc_info=True)
+        return _err(tool_call_id, f"Error creating skill '{name}': {e}")
 
 
-@tool("skill_manage", parse_docstring=True)
-async def skill_manage_tool(
-    runtime: Runtime,
-    action: str,
+@tool(parse_docstring=True)
+async def edit_skill(
     name: str,
-    content: str | None = None,
-    path: str | None = None,
-    find: str | None = None,
-    replace: str | None = None,
-    expected_count: int | None = None,
-) -> str:
-    """Manage custom skills under skills/custom/.
+    content: str,
+    runtime: Runtime,
+) -> Command:
+    """Edit an existing custom skill's SKILL.md.
+
+    Replaces the entire SKILL.md with the new content. The content must be
+    Markdown with YAML frontmatter.
 
     Args:
-        action: One of create, patch, edit, delete, write_file, remove_file.
-        name: Skill name in hyphen-case.
-        content: New file content for create, edit, or write_file.
-        path: Supporting file path for write_file or remove_file.
-        find: Existing text to replace for patch.
-        replace: Replacement text for patch.
-        expected_count: Optional expected number of replacements for patch.
+        name: Name of the skill to edit.
+        content: New full SKILL.md content.
     """
-    return await _skill_manage_impl(
-        runtime=runtime,
-        action=action,
-        name=name,
-        content=content,
-        path=path,
-        find=find,
-        replace=replace,
-        expected_count=expected_count,
-    )
+    tool_call_id = runtime.tool_call_id
+
+    if not content or not content.strip():
+        return _err(tool_call_id, "Error: content is required. Provide the new SKILL.md content.")
+
+    try:
+        name = SkillStorage.validate_skill_name(name)
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: invalid skill name '{name}': {e}")
+
+    user_id = resolve_runtime_user_id(runtime)
+    thread_id = _get_thread_id(runtime)
+    storage = get_or_new_skill_storage(user_id=str(user_id))
+
+    try:
+        storage.ensure_custom_skill_is_editable(name)
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: {e}")
+    except FileNotFoundError:
+        return _err(tool_call_id, f"Error: skill '{name}' does not exist. Use create_skill first.")
+
+    try:
+        storage.validate_skill_markdown_content(name, content)
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: invalid SKILL.md content: {e}")
+
+    try:
+        scan = await _scan_or_raise(content, location=f"{name}/{SKILL_MD_FILE}")
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: {e}")
+
+    try:
+        skill_file = storage.get_custom_skill_file(name)
+        prev_content = skill_file.read_text(encoding="utf-8")
+        storage.write_custom_skill(name, SKILL_MD_FILE, content)
+        storage.append_history(
+            name,
+            _history_record(
+                action="edit",
+                file_path=SKILL_MD_FILE,
+                prev_content=prev_content,
+                new_content=content,
+                thread_id=thread_id,
+                scanner=scan,
+            ),
+        )
+        await refresh_skills_system_prompt_cache_async()
+
+        logger.info("[edit_skill] Updated skill '%s' (user=%s)", name, user_id)
+        return Command(update={"messages": [ToolMessage(
+            content=f"Skill '{name}' updated successfully.",
+            tool_call_id=tool_call_id,
+        )]})
+    except Exception as e:
+        logger.error("[edit_skill] Failed: %s", e, exc_info=True)
+        return _err(tool_call_id, f"Error updating skill '{name}': {e}")
 
 
-skill_manage_tool.func = make_sync_tool_wrapper(_skill_manage_impl, "skill_manage")
+@tool(parse_docstring=True)
+async def delete_skill(
+    name: str,
+    runtime: Runtime,
+) -> Command:
+    """Delete a custom skill from the server.
+
+    Args:
+        name: Name of the skill to delete.
+    """
+    tool_call_id = runtime.tool_call_id
+
+    try:
+        name = SkillStorage.validate_skill_name(name)
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: invalid skill name '{name}': {e}")
+
+    user_id = resolve_runtime_user_id(runtime)
+    thread_id = _get_thread_id(runtime)
+    storage = get_or_new_skill_storage(user_id=str(user_id))
+
+    try:
+        storage.ensure_custom_skill_is_editable(name)
+    except ValueError as e:
+        return _err(tool_call_id, f"Error: {e}")
+    except FileNotFoundError:
+        return _err(tool_call_id, f"Error: skill '{name}' does not exist.")
+
+    try:
+        storage.delete_custom_skill(
+            name,
+            history_meta=_history_record(
+                action="delete",
+                file_path=SKILL_MD_FILE,
+                prev_content=None,
+                new_content=None,
+                thread_id=thread_id,
+                scanner={"decision": "allow", "reason": "Deletion requested."},
+            ),
+        )
+        await refresh_skills_system_prompt_cache_async()
+
+        logger.info("[delete_skill] Deleted skill '%s' (user=%s)", name, user_id)
+        return Command(update={"messages": [ToolMessage(
+            content=f"Skill '{name}' deleted successfully.",
+            tool_call_id=tool_call_id,
+        )]})
+    except Exception as e:
+        logger.error("[delete_skill] Failed: %s", e, exc_info=True)
+        return _err(tool_call_id, f"Error deleting skill '{name}': {e}")

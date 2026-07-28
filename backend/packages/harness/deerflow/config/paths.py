@@ -223,6 +223,18 @@ class Paths:
         """Per-user per-agent memory: `{base_dir}/users/{user_id}/agents/{name}/memory.json`."""
         return self.user_agent_dir(user_id, agent_name) / "memory.json"
 
+    def user_skills_dir(self, user_id: str) -> Path:
+        """Per-user root for that user's custom skills: `{base_dir}/users/{user_id}/skills/`."""
+        return self.user_dir(user_id) / "skills"
+
+    def user_custom_skills_dir(self, user_id: str) -> Path:
+        """Per-user custom skills directory: `{base_dir}/users/{user_id}/skills/custom/`."""
+        return self.user_skills_dir(user_id) / "custom"
+
+    def user_skill_dir(self, user_id: str, skill_name: str) -> Path:
+        """Per-user per-skill directory: `{base_dir}/users/{user_id}/skills/custom/{name}/`."""
+        return self.user_custom_skills_dir(user_id) / skill_name.lower()
+
     def thread_dir(self, thread_id: str, *, user_id: str | None = None) -> Path:
         """
         Host path for a thread's data.

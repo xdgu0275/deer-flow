@@ -888,7 +888,7 @@ class DeerFlowClient:
                     "category": s.category,
                     "enabled": s.enabled,
                 }
-                for s in get_or_new_skill_storage().load_skills(enabled_only=enabled_only)
+                for s in get_or_new_skill_storage(user_id=get_effective_user_id()).load_skills(enabled_only=enabled_only)
             ]
         }
 
@@ -999,7 +999,7 @@ class DeerFlowClient:
         """
         from deerflow.skills.storage import get_or_new_skill_storage
 
-        skill = next((s for s in get_or_new_skill_storage().load_skills(enabled_only=False) if s.name == name), None)
+        skill = next((s for s in get_or_new_skill_storage(user_id=get_effective_user_id()).load_skills(enabled_only=False) if s.name == name), None)
         if skill is None:
             return None
         return {
@@ -1026,7 +1026,7 @@ class DeerFlowClient:
         """
         from deerflow.skills.storage import get_or_new_skill_storage
 
-        skills = get_or_new_skill_storage().load_skills(enabled_only=False)
+        skills = get_or_new_skill_storage(user_id=get_effective_user_id()).load_skills(enabled_only=False)
         skill = next((s for s in skills if s.name == name), None)
         if skill is None:
             raise ValueError(f"Skill '{name}' not found")
@@ -1049,7 +1049,7 @@ class DeerFlowClient:
         self._agent_config_key = None
         reload_extensions_config()
 
-        updated = next((s for s in get_or_new_skill_storage().load_skills(enabled_only=False) if s.name == name), None)
+        updated = next((s for s in get_or_new_skill_storage(user_id=get_effective_user_id()).load_skills(enabled_only=False) if s.name == name), None)
         if updated is None:
             raise RuntimeError(f"Skill '{name}' disappeared after update")
         return {
@@ -1073,7 +1073,7 @@ class DeerFlowClient:
             FileNotFoundError: If the file does not exist.
             ValueError: If the file is invalid.
         """
-        return get_or_new_skill_storage().install_skill_from_archive(skill_path)
+        return get_or_new_skill_storage(user_id=get_effective_user_id()).install_skill_from_archive(skill_path)
 
     # ------------------------------------------------------------------
     # Public API — memory management

@@ -42,6 +42,8 @@ class LocalSkillStorage(SkillStorage):
         host_path: str | None = None,
         container_path: str = DEFAULT_SKILLS_CONTAINER_PATH,
         app_config=None,
+        public_host_path: str | None = None,
+        custom_host_path: str | None = None,
     ) -> None:
         super().__init__(container_path=container_path)
         if host_path is None:
@@ -51,6 +53,8 @@ class LocalSkillStorage(SkillStorage):
             self._host_root: Path = config.skills.get_skills_path()
         else:
             self._host_root = resolve_path(host_path)
+        self._public_root = resolve_path(public_host_path) if public_host_path is not None else self._host_root / SkillCategory.PUBLIC.value
+        self._custom_root = resolve_path(custom_host_path) if custom_host_path is not None else self._host_root / SkillCategory.CUSTOM.value
 
     # ------------------------------------------------------------------
     # Abstract operation implementations
@@ -59,18 +63,32 @@ class LocalSkillStorage(SkillStorage):
     def get_skills_root_path(self) -> Path:
         return self._host_root
 
+    def get_public_skills_root_path(self) -> Path:
+        return self._public_root
+
+    def get_custom_skills_root_path(self) -> Path:
+        return self._custom_root
+
+    def get_custom_skill_dir(self, name: str) -> Path:
+        normalized_name = self.validate_skill_name(name)
+        return self._custom_root / normalized_name
+
+    def get_skill_history_file(self, name: str) -> Path:
+        normalized_name = self.validate_skill_name(name)
+        return self._custom_root / ".history" / f"{normalized_name}.jsonl"
+
     def custom_skill_exists(self, name: str) -> bool:
         return self.get_custom_skill_file(name).exists()
 
     def public_skill_exists(self, name: str) -> bool:
         normalized_name = self.validate_skill_name(name)
-        return (self._host_root / SkillCategory.PUBLIC.value / normalized_name / SKILL_MD_FILE).exists()
+        return (self._public_root / normalized_name / SKILL_MD_FILE).exists()
 
     def _iter_skill_files(self) -> Iterable[tuple[SkillCategory, Path, Path]]:
-        if not self._host_root.exists():
-            return
-        for category in SkillCategory:
-            category_path = self._host_root / category.value
+        for category, category_path in (
+            (SkillCategory.PUBLIC, self._public_root),
+            (SkillCategory.CUSTOM, self._custom_root),
+        ):
             if not category_path.exists() or not category_path.is_dir():
                 continue
             for current_root, dir_names, file_names in os.walk(category_path, followlinks=True):
@@ -103,7 +121,7 @@ class LocalSkillStorage(SkillStorage):
 
         logger.info("Installing skill from %s", archive_path)
         path = Path(archive_path)
-        custom_dir = self._host_root / "custom"
+        custom_dir = self._custom_root
 
         # The per-file security scan is an async LLM call and must stay on the
         # event loop; every filesystem phase around it runs in a worker thread.

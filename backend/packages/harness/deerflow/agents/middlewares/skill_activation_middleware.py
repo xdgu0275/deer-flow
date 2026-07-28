@@ -16,6 +16,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
 
+from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills.slash import parse_slash_skill_reference, resolve_slash_skill
 from deerflow.skills.storage import get_or_new_skill_storage
 from deerflow.skills.storage.skill_storage import SkillStorage
@@ -77,9 +78,10 @@ class SkillActivationMiddleware(AgentMiddleware):
         self._app_config = app_config
 
     def _storage(self) -> SkillStorage:
+        user_id = get_effective_user_id()
         if self._app_config is not None:
-            return get_or_new_skill_storage(app_config=self._app_config)
-        return get_or_new_skill_storage()
+            return get_or_new_skill_storage(app_config=self._app_config, user_id=user_id)
+        return get_or_new_skill_storage(user_id=user_id)
 
     @staticmethod
     def _read_skill_content(skill_file: Path, skills_root: Path) -> str:

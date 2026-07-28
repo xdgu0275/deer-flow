@@ -921,9 +921,11 @@ class ChannelManager:
             )
         return self._client
 
-    def _get_skill_storage(self) -> SkillStorage:
+    def _get_skill_storage(self, user_id: str | None = None) -> SkillStorage:
+        if user_id is not None:
+            return get_or_new_skill_storage(user_id=user_id)
         if self._skill_storage is None:
-            self._skill_storage = get_or_new_skill_storage()
+            self._skill_storage = get_or_new_skill_storage(user_id=get_effective_user_id())
         return self._skill_storage
 
     # -- lifecycle ---------------------------------------------------------
@@ -1540,7 +1542,7 @@ class ChannelManager:
                 lambda: _resolve_slash_skill_command(
                     raw_text,
                     self._resolve_available_skill_names(msg),
-                    self._get_skill_storage,
+                    lambda: self._get_skill_storage(_channel_storage_user_id(msg)),
                 )
             )
             if slash_resolution and slash_resolution.failure_message:

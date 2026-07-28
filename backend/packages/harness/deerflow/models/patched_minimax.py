@@ -51,13 +51,45 @@ def _extract_reasoning_text(
 
 def _strip_inline_think_tags(content: str) -> tuple[str, str | None]:
     reasoning_parts: list[str] = []
-
+    
+    # First, extract content BEFORE <think> tag (MiniMax specific format)
+    # MiniMax sometimes returns: "actual_response<think>reasoning</think>"
+    # We need to extract "actual_response" as content, not the reasoning
+    think_start = content.find("<think>")
+    if think_start != -1:
+        # Content before <think> is the actual response
+        before_think = content[:think_start].strip()
+        # Extract reasoning from within tags
+        think_end = content.find("</think>", think_start)
+        if think_end != -1:
+            reasoning = content[think_start + 7:think_end].strip()
+            if reasoning:
+                reasoning_parts.append(reasoning)
+            # Check for additional think tags after
+            remaining = content[think_end + 8:].strip()
+            if remaining:
+                # Recursively process remaining content
+                remaining_cleaned, remaining_reasoning = _strip_inline_think_tags(remaining)
+                if remaining_cleaned:
+                    before_think = before_think + "\n\n" + remaining_cleaned if before_think else remaining_cleaned
+                if remaining_reasoning:
+                    reasoning_parts.append(remaining_reasoning)
+        else:
+            # Unclosed tag - treat rest as reasoning
+            reasoning = content[think_start + 7:].strip()
+            if reasoning:
+                reasoning_parts.append(reasoning)
+        
+        reasoning = "\n\n".join(reasoning_parts) if reasoning_parts else None
+        return before_think, reasoning
+    
+    # Standard format: <think>reasoning</think>actual_response
     def _replace(match: re.Match[str]) -> str:
         reasoning = match.group(1).strip()
         if reasoning:
             reasoning_parts.append(reasoning)
         return ""
-
+    
     cleaned = _THINK_TAG_RE.sub(_replace, content).strip()
     reasoning = "\n\n".join(reasoning_parts) if reasoning_parts else None
     return cleaned, reasoning
@@ -179,10 +211,18 @@ class PatchedChatMiniMax(ChatOpenAI):
         if logprobs:
             generation_info["logprobs"] = logprobs
 
-        reasoning = _extract_reasoning_text(
+        reasoning_from_details = _extract_reasoning_text(
             delta.get("reasoning_details"),
             strip_parts=False,
         )
+        reasoning_from_content = None
+        if isinstance(message_chunk, AIMessageChunk) and isinstance(message_chunk.content, str):
+            cleaned, think_reasoning = _strip_inline_think_tags(message_chunk.content)
+            if cleaned != message_chunk.content:
+                message_chunk.content = cleaned
+            if think_reasoning:
+                reasoning_from_content = think_reasoning
+        reasoning = _merge_reasoning(reasoning_from_details, reasoning_from_content)
         if isinstance(message_chunk, AIMessageChunk):
             if usage_metadata:
                 message_chunk.usage_metadata = usage_metadata

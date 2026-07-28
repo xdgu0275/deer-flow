@@ -1,178 +1,193 @@
 import importlib
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import anyio
 import pytest
 
-skill_manage_module = importlib.import_module("deerflow.tools.skill_manage_tool")
+mod = importlib.import_module("deerflow.tools.skill_manage_tool")
 
 
 def _skill_content(name: str, description: str = "Demo skill") -> str:
     return f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n"
 
 
-async def _async_result(decision: str, reason: str):
+async def _allow_scan_result(*_args, **_kwargs):
     from deerflow.skills.security_scanner import ScanResult
 
-    return ScanResult(decision=decision, reason=reason)
+    return ScanResult(decision="allow", reason="ok")
 
 
-def test_skill_manage_create_and_patch(monkeypatch, tmp_path):
+async def _block_scan_result(*_args, **_kwargs):
+    from deerflow.skills.security_scanner import ScanResult
+
+    return ScanResult(decision="block", reason="malicious content")
+
+
+def _make_runtime(thread_id: str = "thread-1") -> MagicMock:
+    rt = MagicMock()
+    rt.tool_call_id = "call-1"
+    rt.context = {"thread_id": thread_id}
+    rt.config = {"configurable": {"thread_id": thread_id}}
+    return rt
+
+
+def _setup_config_and_storage(monkeypatch, tmp_path, user_id: str = "default-user"):
+    """Create a per-test config and fresh storage scoped to *tmp_path*."""
     skills_root = tmp_path / "skills"
+    (skills_root / "custom").mkdir(parents=True)
     config = SimpleNamespace(
-        skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
+        skills=SimpleNamespace(
+            get_skills_path=lambda: skills_root,
+            container_path="/mnt/skills",
+            use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
+        ),
         skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
     )
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
     monkeypatch.setattr("deerflow.skills.security_scanner.get_app_config", lambda: config)
+    monkeypatch.setattr(mod, "resolve_runtime_user_id", lambda _rt: user_id)
+
+    # Make get_paths() return per-user dirs under tmp_path.
+    # Must patch at the source (deerflow.config.paths) because
+    # get_or_new_skill_storage imports it there, not through mod.
+    from deerflow.config import paths as paths_mod
+
+    test_paths = paths_mod.Paths(base_dir=tmp_path)
+    monkeypatch.setattr(paths_mod, "get_paths", lambda: test_paths)
+
+    # Invalidate previous per-user storages so each test gets a fresh one.
+    from deerflow.skills.storage import reset_skill_storage
+
+    reset_skill_storage()
+    return skills_root, config
+
+
+# ── create_skill ──────────────────────────────────────────────────────
+
+
+def test_create_skill_success(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _allow_scan_result)
+
     refresh_calls = []
 
     async def _refresh():
         refresh_calls.append("refresh")
 
-    monkeypatch.setattr(skill_manage_module, "refresh_skills_system_prompt_cache_async", _refresh)
-    monkeypatch.setattr(skill_manage_module, "scan_skill_content", lambda *args, **kwargs: _async_result("allow", "ok"))
+    monkeypatch.setattr(mod, "refresh_skills_system_prompt_cache_async", _refresh)
 
-    runtime = SimpleNamespace(context={"thread_id": "thread-1"}, config={"configurable": {"thread_id": "thread-1"}})
-
-    result = anyio.run(
-        skill_manage_module.skill_manage_tool.coroutine,
-        runtime,
-        "create",
-        "demo-skill",
-        _skill_content("demo-skill"),
-    )
-    assert "Created custom skill" in result
-
-    patch_result = anyio.run(
-        skill_manage_module.skill_manage_tool.coroutine,
-        runtime,
-        "patch",
-        "demo-skill",
-        None,
-        None,
-        "Demo skill",
-        "Patched skill",
-        1,
-    )
-    assert "Patched custom skill" in patch_result
-    assert "Patched skill" in (skills_root / "custom" / "demo-skill" / "SKILL.md").read_text(encoding="utf-8")
-    assert refresh_calls == ["refresh", "refresh"]
-
-
-def test_skill_manage_patch_replaces_single_occurrence_by_default(monkeypatch, tmp_path):
-    skills_root = tmp_path / "skills"
-    config = SimpleNamespace(
-        skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
-        skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
-    )
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-    monkeypatch.setattr("deerflow.skills.security_scanner.get_app_config", lambda: config)
-
-    async def _refresh():
-        return None
-
-    monkeypatch.setattr(skill_manage_module, "refresh_skills_system_prompt_cache_async", _refresh)
-    monkeypatch.setattr(skill_manage_module, "scan_skill_content", lambda *args, **kwargs: _async_result("allow", "ok"))
-
-    runtime = SimpleNamespace(context={"thread_id": "thread-1"}, config={"configurable": {"thread_id": "thread-1"}})
-    content = _skill_content("demo-skill", "Demo skill") + "\nRepeated: Demo skill\n"
-
-    anyio.run(skill_manage_module.skill_manage_tool.coroutine, runtime, "create", "demo-skill", content)
-    patch_result = anyio.run(
-        skill_manage_module.skill_manage_tool.coroutine,
-        runtime,
-        "patch",
-        "demo-skill",
-        None,
-        None,
-        "Demo skill",
-        "Patched skill",
-    )
-
-    skill_text = (skills_root / "custom" / "demo-skill" / "SKILL.md").read_text(encoding="utf-8")
-    assert "1 replacement(s) applied, 2 match(es) found" in patch_result
-    assert skill_text.count("Patched skill") == 1
-    assert skill_text.count("Demo skill") == 1
-
-
-def test_skill_manage_rejects_public_skill_patch(monkeypatch, tmp_path):
-    skills_root = tmp_path / "skills"
-    public_dir = skills_root / "public" / "deep-research"
-    public_dir.mkdir(parents=True, exist_ok=True)
-    (public_dir / "SKILL.md").write_text(_skill_content("deep-research"), encoding="utf-8")
-    config = SimpleNamespace(
-        skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
-        skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
-    )
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-
-    runtime = SimpleNamespace(context={}, config={"configurable": {}})
-
-    with pytest.raises(ValueError, match="built-in skill"):
-        anyio.run(
-            skill_manage_module.skill_manage_tool.coroutine,
-            runtime,
-            "patch",
-            "deep-research",
-            None,
-            None,
-            "Demo skill",
-            "Patched",
-        )
-
-
-def test_skill_manage_sync_wrapper_supported(monkeypatch, tmp_path):
-    skills_root = tmp_path / "skills"
-    config = SimpleNamespace(
-        skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
-        skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
-    )
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-    refresh_calls = []
-
-    async def _refresh():
-        refresh_calls.append("refresh")
-
-    monkeypatch.setattr(skill_manage_module, "refresh_skills_system_prompt_cache_async", _refresh)
-    monkeypatch.setattr(skill_manage_module, "scan_skill_content", lambda *args, **kwargs: _async_result("allow", "ok"))
-
-    runtime = SimpleNamespace(context={"thread_id": "thread-sync"}, config={"configurable": {"thread_id": "thread-sync"}})
-    result = skill_manage_module.skill_manage_tool.func(
-        runtime=runtime,
-        action="create",
-        name="sync-skill",
-        content=_skill_content("sync-skill"),
-    )
-
-    assert "Created custom skill" in result
+    storage = mod.get_or_new_skill_storage(user_id="default-user")
+    runtime = _make_runtime()
+    result = anyio.run(mod.create_skill.coroutine, "demo-skill", _skill_content("demo-skill"), runtime)
+    assert "created successfully" in result.update["messages"][0].content.lower()
+    assert storage.custom_skill_exists("demo-skill")
     assert refresh_calls == ["refresh"]
 
 
-def test_skill_manage_rejects_support_path_traversal(monkeypatch, tmp_path):
-    skills_root = tmp_path / "skills"
-    config = SimpleNamespace(
-        skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
-        skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
+def test_create_skill_rejects_duplicate(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _allow_scan_result)
+
+    storage = mod.get_or_new_skill_storage(user_id="default-user")
+    storage.write_custom_skill("dup-skill", "SKILL.md", _skill_content("dup-skill"))
+
+    runtime = _make_runtime()
+    result = anyio.run(mod.create_skill.coroutine, "dup-skill", _skill_content("dup-skill"), runtime)
+    assert "already exists" in result.update["messages"][0].content
+
+
+def test_create_skill_rejects_blocked_by_scanner(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _block_scan_result)
+
+    runtime = _make_runtime()
+    result = anyio.run(mod.create_skill.coroutine, "evil-skill", _skill_content("evil-skill", "dangerous"), runtime)
+    assert "Security scan blocked" in result.update["messages"][0].content
+
+
+def test_create_skill_rejects_invalid_frontmatter(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _allow_scan_result)
+
+    runtime = _make_runtime()
+    result = anyio.run(mod.create_skill.coroutine, "bad-skill", "# Just markdown, no frontmatter", runtime)
+    assert ("invalid" in result.update["messages"][0].content.lower()) or (
+        "Invalid" in result.update["messages"][0].content
     )
-    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
-    monkeypatch.setattr("deerflow.skills.security_scanner.get_app_config", lambda: config)
+
+
+def test_create_skill_rejects_invalid_name(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+
+    runtime = _make_runtime()
+    result = anyio.run(mod.create_skill.coroutine, "../traversal", _skill_content("bad"), runtime)
+    assert "invalid skill name" in result.update["messages"][0].content.lower()
+
+
+# ── edit_skill ────────────────────────────────────────────────────────
+
+
+def test_edit_skill_success(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _allow_scan_result)
+
+    storage = mod.get_or_new_skill_storage(user_id="default-user")
+    storage.write_custom_skill("edit-me", "SKILL.md", _skill_content("edit-me", "Original"))
+
+    refresh_calls = []
 
     async def _refresh():
-        return None
+        refresh_calls.append("refresh")
 
-    monkeypatch.setattr(skill_manage_module, "refresh_skills_system_prompt_cache_async", _refresh)
-    monkeypatch.setattr(skill_manage_module, "scan_skill_content", lambda *args, **kwargs: _async_result("allow", "ok"))
+    monkeypatch.setattr(mod, "refresh_skills_system_prompt_cache_async", _refresh)
 
-    runtime = SimpleNamespace(context={"thread_id": "thread-1"}, config={"configurable": {"thread_id": "thread-1"}})
-    anyio.run(skill_manage_module.skill_manage_tool.coroutine, runtime, "create", "demo-skill", _skill_content("demo-skill"))
+    runtime = _make_runtime()
+    new_content = _skill_content("edit-me", "Updated")
+    result = anyio.run(mod.edit_skill.coroutine, "edit-me", new_content, runtime)
+    assert "updated successfully" in result.update["messages"][0].content.lower()
+    assert "Updated" in storage.read_custom_skill("edit-me")
+    assert refresh_calls == ["refresh"]
 
-    with pytest.raises(ValueError, match="parent-directory traversal|selected support directory"):
-        anyio.run(
-            skill_manage_module.skill_manage_tool.coroutine,
-            runtime,
-            "write_file",
-            "demo-skill",
-            "malicious overwrite",
-            "references/../SKILL.md",
-        )
+
+def test_edit_skill_rejects_nonexistent(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _allow_scan_result)
+
+    runtime = _make_runtime()
+    result = anyio.run(mod.edit_skill.coroutine, "no-such", _skill_content("no-such"), runtime)
+    assert "does not exist" in result.update["messages"][0].content
+
+
+# ── delete_skill ──────────────────────────────────────────────────────
+
+
+def test_delete_skill_success(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _allow_scan_result)
+
+    storage = mod.get_or_new_skill_storage(user_id="default-user")
+    storage.write_custom_skill("del-me", "SKILL.md", _skill_content("del-me"))
+
+    refresh_calls = []
+
+    async def _refresh():
+        refresh_calls.append("refresh")
+
+    monkeypatch.setattr(mod, "refresh_skills_system_prompt_cache_async", _refresh)
+
+    assert storage.custom_skill_exists("del-me")
+    runtime = _make_runtime()
+    result = anyio.run(mod.delete_skill.coroutine, "del-me", runtime)
+    assert "deleted successfully" in result.update["messages"][0].content.lower()
+    assert not storage.custom_skill_exists("del-me")
+    assert refresh_calls == ["refresh"]
+
+
+def test_delete_skill_rejects_nonexistent(monkeypatch, tmp_path):
+    skills_root, config = _setup_config_and_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "scan_skill_content", _allow_scan_result)
+
+    runtime = _make_runtime()
+    result = anyio.run(mod.delete_skill.coroutine, "no-such", runtime)
+    assert "does not exist" in result.update["messages"][0].content

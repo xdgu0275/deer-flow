@@ -91,6 +91,7 @@ fi
 
 PYTHONPATH=. exec uv run uvicorn app.gateway.app:app \
     --host 0.0.0.0 --port 8001 \
+    --ws-max-size 104857600 \
     --reload \
     --reload-include='*.yaml' \
     --reload-include='.env' \

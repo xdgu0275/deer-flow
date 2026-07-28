@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from deerflow.config.agents_config import load_agent_soul
+from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills.storage import get_or_new_skill_storage
 from deerflow.skills.types import Skill, SkillCategory
 from deerflow.subagents import get_available_subagent_names
@@ -20,14 +21,14 @@ logger = logging.getLogger(__name__)
 _ENABLED_SKILLS_REFRESH_WAIT_TIMEOUT_SECONDS = 5.0
 _enabled_skills_lock = threading.Lock()
 _enabled_skills_cache: list[Skill] | None = None
-_enabled_skills_by_config_cache: dict[int, tuple[object, list[Skill]]] = {}
+_enabled_skills_by_config_cache: dict[tuple[int, str], tuple[object, list[Skill]]] = {}
 _enabled_skills_refresh_active = False
 _enabled_skills_refresh_version = 0
 _enabled_skills_refresh_event = threading.Event()
 
 
-def _load_enabled_skills_sync() -> list[Skill]:
-    return list(get_or_new_skill_storage().load_skills(enabled_only=True))
+def _load_enabled_skills_sync(user_id: str | None = None) -> list[Skill]:
+    return list(get_or_new_skill_storage(user_id=user_id or get_effective_user_id()).load_skills(enabled_only=True))
 
 
 def _start_enabled_skills_refresh_thread() -> None:
@@ -128,18 +129,13 @@ def get_cached_enabled_skills() -> list[Skill]:
     return []
 
 
-def get_enabled_skills_for_config(app_config: AppConfig | None = None) -> list[Skill]:
-    """Return enabled skills using the caller's config source.
-
-    When a concrete ``app_config`` is supplied, cache the loaded skills by that
-    config object's identity so request-scoped config injection still resolves
-    skill paths from the matching config without rescanning storage on every
-    agent factory call.
-    """
+def get_enabled_skills_for_config(app_config: AppConfig | None = None, *, user_id: str | None = None) -> list[Skill]:
+    """Return enabled skills using the caller's config source and current user."""
+    effective_user_id = str(user_id or get_effective_user_id())
     if app_config is None:
-        return _get_enabled_skills()
+        return list(get_or_new_skill_storage(user_id=effective_user_id).load_skills(enabled_only=True))
 
-    cache_key = id(app_config)
+    cache_key = (id(app_config), effective_user_id)
     with _enabled_skills_lock:
         cached = _enabled_skills_by_config_cache.get(cache_key)
         if cached is not None:
@@ -147,7 +143,7 @@ def get_enabled_skills_for_config(app_config: AppConfig | None = None) -> list[S
             if cached_config is app_config:
                 return list(cached_skills)
 
-    skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
+    skills = list(get_or_new_skill_storage(app_config=app_config, user_id=effective_user_id).load_skills(enabled_only=True))
     with _enabled_skills_lock:
         _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
     return list(skills)
@@ -175,8 +171,8 @@ After completing a task, consider creating or updating a skill when:
 - You overcame non-obvious errors or pitfalls
 - The user corrected your approach and the corrected version worked
 - You discovered a non-trivial, recurring workflow
-If you used a skill and encountered issues not covered by it, patch it immediately.
-Prefer patch over edit. Before creating a new skill, confirm with the user first.
+If you used a skill and encountered issues not covered by it, update it immediately using `edit_skill`.
+Before creating a new skill, confirm with the user first.
 Skip simple one-off tasks.
 """
 
@@ -456,6 +452,13 @@ You: "Deploying to staging..." [proceed]
 - User uploads: `/mnt/user-data/uploads` - Files uploaded by the user (automatically listed in context)
 - User workspace: `/mnt/user-data/workspace` - Working directory for temporary files
 - Output files: `/mnt/user-data/outputs` - Final deliverables must be saved here
+- Desktop: `/mnt/desktop` - User's Windows desktop files
+- Downloads: `/mnt/downloads` - User's Windows downloads
+- Documents: `/mnt/documents` - User's Windows documents
+- Workspace: `/mnt/workspace` - Shared working directory
+- Skills: `/mnt/skills/public` and `/mnt/skills/custom` - Available skills and their source files
+- Agents: `/mnt/agents/custom` - User's custom agent configurations
+- WSL Home: `/mnt/wsl-home` - WSL Linux home directory
 
 **File Management:**
 - Uploaded files are automatically listed in the <uploaded_files> section before each request
@@ -634,6 +637,12 @@ You have access to skills that provide optimized workflows for specific tasks. E
 - Follow the activated skill before choosing a general workflow.
 - The runtime injects the activated skill content for explicit slash activations; do not call `read_file` for that SKILL.md again unless the injected skill references supporting resources you need.
 
+**Creating and Modifying Custom Skills:**
+- Use `create_skill` to create a new skill. You MUST provide both `name` and `content` in a single call. The `content` is the full SKILL.md Markdown with YAML frontmatter.
+- Use `edit_skill` to update an existing skill's SKILL.md. Provide the full new content.
+- Use `delete_skill` to remove a custom skill.
+- Do NOT use the general `write_file` tool to write files under `/mnt/skills/custom/`. Skills written that way are NOT saved to the server.
+
 **Skills are located at:** {container_base_path}
 {skill_evolution_section}
 {skills_list}
@@ -641,9 +650,9 @@ You have access to skills that provide optimized workflows for specific tasks. E
 </skill_system>"""
 
 
-def get_skills_prompt_section(available_skills: set[str] | None = None, *, app_config: AppConfig | None = None) -> str:
+def get_skills_prompt_section(available_skills: set[str] | None = None, *, app_config: AppConfig | None = None, user_id: str | None = None) -> str:
     """Generate the skills prompt section with available skills list."""
-    skills = get_enabled_skills_for_config(app_config)
+    skills = get_enabled_skills_for_config(app_config, user_id=user_id)
 
     if app_config is None:
         try:
@@ -761,6 +770,7 @@ def apply_prompt_template(
     agent_name: str | None = None,
     available_skills: set[str] | None = None,
     app_config: AppConfig | None = None,
+    user_id: str | None = None,
     deferred_names: frozenset[str] = frozenset(),
 ) -> str:
     # Include subagent section only if enabled (from runtime parameter)
@@ -786,7 +796,7 @@ def apply_prompt_template(
     )
 
     # Get skills section
-    skills_section = get_skills_prompt_section(available_skills, app_config=app_config)
+    skills_section = get_skills_prompt_section(available_skills, app_config=app_config, user_id=user_id)
 
     # Get deferred tools section (tool_search)
     deferred_tools_section = get_deferred_tools_prompt_section(deferred_names=deferred_names)

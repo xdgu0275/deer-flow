@@ -719,9 +719,10 @@ export function useThreadStream({
 
   const hasVisibleStreamState =
     Boolean(threadId) || liveMessagesThreadId === currentViewThreadId;
+  // Fix: Always show messages when threadId exists, even after stream ends
   const persistedMessages = useMemo(
-    () => (hasVisibleStreamState ? thread.messages : []),
-    [hasVisibleStreamState, thread.messages],
+    () => (threadId ? thread.messages : (hasVisibleStreamState ? thread.messages : [])),
+    [threadId, hasVisibleStreamState, thread.messages],
   );
   const visibleHistory = useMemo(
     () => (threadId ? history : []),

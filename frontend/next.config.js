@@ -25,6 +25,12 @@ const config = {
     defaultLocale: "en",
   },
   devIndicators: false,
+  allowedDevOrigins: [
+    "10.121.177.227",
+    "10.121.176.162",
+    "localhost",
+    "127.0.0.1",
+  ],
   async rewrites() {
     const rewrites = [];
     const gatewayURL = getInternalServiceURL(

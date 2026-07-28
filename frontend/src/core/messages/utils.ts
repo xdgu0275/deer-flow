@@ -334,7 +334,9 @@ export function extractContentFromMessage(message: Message) {
         }
         switch (content.type) {
           case "text":
-            return content.text;
+            return message.type === "ai"
+              ? splitInlineReasoning(content.text).content
+              : content.text;
           case "image_url":
             const imageURL = extractURLFromImageURLContent(content.image_url);
             return `![image](${imageURL})`;

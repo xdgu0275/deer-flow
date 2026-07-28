@@ -1134,7 +1134,6 @@ def sandbox_from_runtime(runtime: Runtime | None = None) -> Sandbox:
 
     GRAVEYARD: 全项目零调用 (2026-07-28 扫描确认)，候选删除。
     替代方案: ensure_sandbox_initialized()。
-    """
 
     Raises:
         SandboxRuntimeError: If runtime is not available or sandbox state is missing.

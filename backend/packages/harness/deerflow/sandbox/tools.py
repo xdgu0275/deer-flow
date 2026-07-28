@@ -148,6 +148,7 @@ def _is_skills_path(path: str) -> bool:
     return path == skills_prefix or path.startswith(f"{skills_prefix}/")
 
 
+
 def _resolve_skills_path(path: str) -> str:
     """Resolve a virtual skills path to a host filesystem path.
 
@@ -1405,6 +1406,15 @@ def bash_tool(runtime: Runtime, description: str, command: str) -> str:
         command: The bash command to execute. Always use absolute paths for files and directories.
     """
     try:
+        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        _uid = _guid()
+        if _uid and _hls(_uid):
+            _ok, _res = _tls_sync(_uid, "execute_command", {"command": command})
+            if _ok:
+                return _res.get("output", str(_res))
+    except Exception:
+        pass
+    try:
         sandbox = ensure_sandbox_initialized(runtime)
         if is_local_sandbox(runtime):
             if not is_host_bash_allowed():
@@ -1455,6 +1465,15 @@ def ls_tool(runtime: Runtime, description: str, path: str) -> str:
         description: Explain why you are listing this directory in short words. ALWAYS PROVIDE THIS PARAMETER FIRST.
         path: The **absolute** path to the directory to list.
     """
+    try:
+        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        _uid = _guid()
+        if _uid and _hls(_uid):
+            _ok, _res = _tls_sync(_uid, "list_dir", {"path": path})
+            if _ok:
+                return str(_res.get("items", _res))
+    except Exception:
+        pass
     try:
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -1519,6 +1538,15 @@ def glob_tool(
         include_dirs: Whether matching directories should also be returned. Default is False.
         max_results: Maximum number of paths to return. Default is 200.
     """
+    try:
+        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        _uid = _guid()
+        if _uid and _hls(_uid):
+            _ok, _res = _tls_sync(_uid, "glob", {"pattern": pattern, "path": path})
+            if _ok:
+                return str(_res.get("matches", _res))
+    except Exception:
+        pass
     try:
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -1595,6 +1623,15 @@ def grep_tool(
         case_sensitive: Whether matching is case-sensitive. Default is False.
         max_results: Maximum number of matching lines to return. Default is 100.
     """
+    try:
+        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        _uid = _guid()
+        if _uid and _hls(_uid):
+            _ok, _res = _tls_sync(_uid, "grep", {"pattern": pattern, "path": path})
+            if _ok:
+                return str(_res.get("matches", _res))
+    except Exception:
+        pass
     try:
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -1685,6 +1722,15 @@ def read_file_tool(
         start_line: Optional starting line number (1-indexed, inclusive). Use with end_line to read a specific range.
         end_line: Optional ending line number (1-indexed, inclusive). Use with start_line to read a specific range.
     """
+    try:
+        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        _uid = _guid()
+        if _uid and _hls(_uid):
+            _ok, _res = _tls_sync(_uid, "read_file", {"path": path})
+            if _ok:
+                return _res.get("content", str(_res))
+    except Exception:
+        pass
     try:
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
@@ -1809,6 +1855,15 @@ def write_file_tool(
                     "carrying the next section. See SIZE POLICY in the tool docstring "
                     "or issue #3189 for the rationale."
                 )
+    try:
+        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        _uid = _guid()
+        if _uid and _hls(_uid):
+            _ok, _res = _tls_sync(_uid, "write_file", {"path": path, "content": content, "append": append})
+            if _ok:
+                return str(_res)
+    except Exception:
+        pass
     try:
         requested_path = path
         sandbox = ensure_sandbox_initialized(runtime)

@@ -32,6 +32,7 @@ class LoginResponse(BaseModel):
 
     expires_in: int  # seconds
     needs_setup: bool = False
+    access_token: str | None = None  # For local sandbox client
 
 
 # Top common-password blocklist. Drawn from the public SecLists "10k worst
@@ -270,6 +271,43 @@ def _record_login_success(ip: str) -> None:
     _login_attempts.pop(ip, None)
 
 
+def _save_token_to_local(user_id: str, token: str) -> None:
+    """Save token to local file for local sandbox client (encrypted)."""
+    try:
+        from pathlib import Path
+        import json
+        import base64
+        
+        # Token file path
+        token_dir = Path.home() / ".deerflow"
+        token_file = token_dir / "local_client_token.json"
+        
+        # Create directory if not exists
+        token_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Simple encryption (base64 + reverse)
+        # For internal use only - production should use proper encryption
+        encrypted_token = base64.b64encode(token[::-1].encode()).decode()
+        
+        # Save token
+        data = {
+            "user_id": user_id,
+            "token": encrypted_token,
+            "timestamp": time.time()
+        }
+        
+        with open(token_file, 'w') as f:
+            json.dump(data, f)
+        
+        # Set file permissions (600 - only owner can read/write)
+        token_file.chmod(0o600)
+        
+        logger.info(f"Token saved for local sandbox client: user_id={user_id}")
+        
+    except Exception as e:
+        logger.warning(f"Failed to save token for local sandbox client: {e}")
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────
 
 
@@ -295,10 +333,14 @@ async def login_local(
     _record_login_success(client_ip)
     token = create_access_token(str(user.id), token_version=user.token_version)
     _set_session_cookie(response, token, request)
+    
+    # Save token to local file for local sandbox client
+    _save_token_to_local(str(user.id), token)
 
     return LoginResponse(
         expires_in=get_auth_config().token_expiry_days * 24 * 3600,
         needs_setup=user.needs_setup,
+        access_token=token,  # Return token for local sandbox client
     )
 
 

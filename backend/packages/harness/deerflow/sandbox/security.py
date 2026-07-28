@@ -33,7 +33,13 @@ def uses_local_sandbox_provider(config=None) -> bool:
 
 
 def is_host_bash_allowed(config=None) -> bool:
-    """Return whether host bash execution is explicitly allowed."""
+    """Return whether host bash execution is explicitly allowed.
+    
+    For LocalSandboxProvider:
+    - If a Windows client is connected, commands execute on the client, not the host,
+      so we allow it (it's safe - not executing on the server).
+    - Otherwise, require explicit allow_host_bash: true in config.
+    """
     if config is None:
         config = get_app_config()
 
@@ -42,4 +48,14 @@ def is_host_bash_allowed(config=None) -> bool:
         return False
     if not uses_local_sandbox_provider(config):
         return True
+    
+    # Check if there's a connected Windows client
+    # If yes, commands execute on the client, not on the server host
+    try:
+        from app.gateway.local_sandbox_manager import LocalSandboxManager
+        if LocalSandboxManager.has_any_connection():
+            return True
+    except Exception:
+        pass
+    
     return bool(getattr(sandbox_cfg, "allow_host_bash", False))

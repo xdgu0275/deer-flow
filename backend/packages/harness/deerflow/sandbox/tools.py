@@ -1406,9 +1406,9 @@ def bash_tool(runtime: Runtime, description: str, command: str) -> str:
         command: The bash command to execute. Always use absolute paths for files and directories.
     """
     try:
-        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        from deerflow.sandbox.local_sandbox_bridge import get_user_id as _guid, try_local_sandbox_sync as _tls_sync
         _uid = _guid()
-        if _uid and _hls(_uid):
+        if _uid:
             _ok, _res = _tls_sync(_uid, "execute_command", {"command": command})
             if _ok:
                 return _res.get("output", str(_res))
@@ -1466,9 +1466,9 @@ def ls_tool(runtime: Runtime, description: str, path: str) -> str:
         path: The **absolute** path to the directory to list.
     """
     try:
-        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        from deerflow.sandbox.local_sandbox_bridge import get_user_id as _guid, try_local_sandbox_sync as _tls_sync
         _uid = _guid()
-        if _uid and _hls(_uid):
+        if _uid:
             _ok, _res = _tls_sync(_uid, "list_dir", {"path": path})
             if _ok:
                 return str(_res.get("items", _res))
@@ -1539,9 +1539,9 @@ def glob_tool(
         max_results: Maximum number of paths to return. Default is 200.
     """
     try:
-        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        from deerflow.sandbox.local_sandbox_bridge import get_user_id as _guid, try_local_sandbox_sync as _tls_sync
         _uid = _guid()
-        if _uid and _hls(_uid):
+        if _uid:
             _ok, _res = _tls_sync(_uid, "glob", {"pattern": pattern, "path": path})
             if _ok:
                 return str(_res.get("matches", _res))
@@ -1624,9 +1624,9 @@ def grep_tool(
         max_results: Maximum number of matching lines to return. Default is 100.
     """
     try:
-        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        from deerflow.sandbox.local_sandbox_bridge import get_user_id as _guid, try_local_sandbox_sync as _tls_sync
         _uid = _guid()
-        if _uid and _hls(_uid):
+        if _uid:
             _ok, _res = _tls_sync(_uid, "grep", {"pattern": pattern, "path": path})
             if _ok:
                 return str(_res.get("matches", _res))
@@ -1723,9 +1723,9 @@ def read_file_tool(
         end_line: Optional ending line number (1-indexed, inclusive). Use with start_line to read a specific range.
     """
     try:
-        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        from deerflow.sandbox.local_sandbox_bridge import get_user_id as _guid, try_local_sandbox_sync as _tls_sync
         _uid = _guid()
-        if _uid and _hls(_uid):
+        if _uid:
             _ok, _res = _tls_sync(_uid, "read_file", {"path": path})
             if _ok:
                 return _res.get("content", str(_res))
@@ -1856,9 +1856,9 @@ def write_file_tool(
                     "or issue #3189 for the rationale."
                 )
     try:
-        from app.gateway.local_sandbox_tools import get_user_id as _guid, has_local_sandbox as _hls, try_local_sandbox_sync as _tls_sync
+        from deerflow.sandbox.local_sandbox_bridge import get_user_id as _guid, try_local_sandbox_sync as _tls_sync
         _uid = _guid()
-        if _uid and _hls(_uid):
+        if _uid:
             _ok, _res = _tls_sync(_uid, "write_file", {"path": path, "content": content, "append": append})
             if _ok:
                 return str(_res)

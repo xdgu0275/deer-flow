@@ -10,6 +10,7 @@ WebSocket 端点：本地沙箱客户端连接
 import json
 import gzip
 import base64
+import hashlib
 import logging
 import asyncio
 import time
@@ -26,6 +27,20 @@ router = APIRouter(tags=["ws-local-sandbox"])
 
 
 # ========== 同步数据准备 ==========
+
+def _sync_compare_payload(sync_data: dict) -> dict:
+    """Return the canonical payload used for sync hash/version comparison."""
+    return {
+        key: value
+        for key, value in sync_data.items()
+        if key not in {"timestamp", "sync_hash", "sync_version"}
+    }
+
+
+def _sync_hash(sync_data: dict) -> str:
+    """Stable content hash for skills/agents sync payload."""
+    raw = json.dumps(_sync_compare_payload(sync_data), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def _read_dir_files(d: "Path") -> dict[str, str]:
     """递归读取目录中所有文本文件 → {相对路径: 文件内容}。跳过二进制文件。"""
@@ -112,7 +127,11 @@ async def prepare_sync_data(user_id: str | None = None) -> dict:
     except Exception as e:
         logger.error(f"准备同步数据失败: {e}")
     
-    logger.info(f"同步数据准备完成: {len(sync_data['public_skills'])} public skills, {len(sync_data['custom_skills'])} custom skills, {len(sync_data['public_agents'])} public agents, {len(sync_data['custom_agents'])} custom agents")
+    digest = _sync_hash(sync_data)
+    sync_data["sync_hash"] = digest
+    sync_data["sync_version"] = digest[:12]
+
+    logger.info(f"同步数据准备完成: {len(sync_data['public_skills'])} public skills, {len(sync_data['custom_skills'])} custom skills, {len(sync_data['public_agents'])} public agents, {len(sync_data['custom_agents'])} custom agents, version={sync_data['sync_version']}")
     return sync_data
 
 
@@ -123,8 +142,9 @@ _last_sync_snapshots: dict[str, str] = {}
 _watchdog_task = None
 
 
-async def _send_sync(ws, sync_data: dict):
+async def _send_sync(ws, sync_data: dict, user_id: str):
     """压缩后发送（1MB→~200KB）"""
+    manager.mark_sync_pending(ws, user_id, sync_data.get("sync_version"), sync_data.get("sync_hash"))
     raw = json.dumps(sync_data, ensure_ascii=False).encode("utf-8")
     compressed = base64.b64encode(gzip.compress(raw)).decode("ascii")
     await ws.send_json({"type": "sync_data", "data": sync_data, "data_compressed": compressed})
@@ -133,7 +153,7 @@ async def _send_sync(ws, sync_data: dict):
 async def _push_to_user(user_id: str, sync_data: dict):
     for ws in manager.active_connections.get(user_id, []):
         try:
-            await _send_sync(ws, sync_data)
+            await _send_sync(ws, sync_data, user_id)
         except Exception as e:
             logger.warning(f"推送sync_data失败(user={user_id}): {e}")
 
@@ -149,8 +169,7 @@ async def sync_watchdog(interval: int = 10):
                 if not manager.active_connections.get(user_id):
                     continue
                 sd = await prepare_sync_data(user_id=user_id)
-                compare = {k: v for k, v in sd.items() if k != "timestamp"}
-                snapshot = json.dumps(compare, sort_keys=True, ensure_ascii=False)
+                snapshot = sd.get("sync_hash") or _sync_hash(sd)
                 old = _last_sync_snapshots.get(user_id)
                 if old != snapshot:
                     _last_sync_snapshots[user_id] = snapshot
@@ -190,12 +209,19 @@ class ConnectionManager:
         self.sandbox_to_ws: Dict[str, WebSocket] = {}
         # user_id -> sandbox_url（Direct模式：用户注册的沙箱URL）
         self.sandbox_urls: Dict[str, str] = {}
+        # websocket -> status: connected | syncing | synced | ready | unhealthy
+        self.ws_status: Dict[WebSocket, str] = {}
+        # websocket -> expected sync metadata
+        self.ws_sync_target: Dict[WebSocket, dict[str, str | None]] = {}
+        # websocket -> acknowledged sync metadata
+        self.ws_sync_ack: Dict[WebSocket, dict[str, Any]] = {}
         
     async def connect(self, websocket: WebSocket, user_id: str):
         """接受连接"""
         await websocket.accept()
         self.active_connections[user_id].append(websocket)
         self.ws_to_user[websocket] = user_id
+        self.ws_status[websocket] = "connected"
         logger.info(f"客户端连接成功: user_id={user_id}, 当前连接数={len(self.active_connections[user_id])}")
         
     def disconnect(self, websocket: WebSocket):
@@ -206,6 +232,9 @@ class ConnectionManager:
                 self.active_connections[user_id].remove(websocket)
             del self.ws_to_user[websocket]
             logger.info(f"客户端断开连接: user_id={user_id}, 剩余连接数={len(self.active_connections[user_id])}")
+            self.ws_status.pop(websocket, None)
+            self.ws_sync_target.pop(websocket, None)
+            self.ws_sync_ack.pop(websocket, None)
         
         # 清理沙箱注册
         sandbox_id = self.ws_to_sandbox.get(websocket)
@@ -225,7 +254,9 @@ class ConnectionManager:
         self.ws_to_sandbox[websocket] = sandbox_id
         self.sandbox_to_ws[sandbox_id] = websocket
         user_id = self.ws_to_user.get(websocket, "unknown")
-        logger.info(f"沙箱注册成功: sandbox_id={sandbox_id}, user_id={user_id}")
+        current_status = self.ws_status.get(websocket, "connected")
+        self.ws_status[websocket] = "ready" if current_status == "synced" else "syncing"
+        logger.info(f"沙箱注册成功: sandbox_id={sandbox_id}, user_id={user_id}, status={self.ws_status[websocket]}")
         
         # 如果提供了sandbox_url，保存映射（Direct模式）
         if sandbox_url:
@@ -242,6 +273,13 @@ class ConnectionManager:
         if connections:
             return connections[-1]  # 返回最后一个
         return None
+
+    def get_ready_connection(self, user_id: str) -> Optional[WebSocket]:
+        """获取用户最新的 ready 连接。"""
+        for ws in reversed(self.active_connections.get(user_id, [])):
+            if self.ws_status.get(ws) == "ready":
+                return ws
+        return None
         
     def get_sandbox_connection(self, sandbox_id: str) -> Optional[WebSocket]:
         """获取沙箱的连接"""
@@ -250,6 +288,60 @@ class ConnectionManager:
     def is_connected(self, user_id: str) -> bool:
         """检查用户是否在线"""
         return len(self.active_connections.get(user_id, [])) > 0
+
+    def has_any_connection(self) -> bool:
+        """检查是否有任意客户端连接。"""
+        return any(self.active_connections.values())
+
+    def is_ready(self, user_id: str) -> bool:
+        """检查用户是否有已同步且已注册沙箱的可用连接。"""
+        return self.get_ready_connection(user_id) is not None
+
+    def mark_sync_pending(self, websocket: WebSocket, user_id: str, version: str | None, digest: str | None):
+        """标记客户端需要应用指定同步版本。"""
+        self.ws_to_user[websocket] = user_id
+        self.ws_status[websocket] = "syncing"
+        self.ws_sync_target[websocket] = {"version": version, "hash": digest}
+        self.ws_sync_ack.pop(websocket, None)
+        logger.info("同步下发: user_id=%s, version=%s", user_id, version)
+
+    def mark_sync_ack(self, websocket: WebSocket, version: str | None, digest: str | None, success: bool, error: str | None = None) -> bool:
+        """记录客户端同步确认；返回该 ACK 是否匹配当前目标版本。"""
+        target = self.ws_sync_target.get(websocket, {})
+        expected_version = target.get("version")
+        expected_hash = target.get("hash")
+        matched = bool(success and version == expected_version and digest == expected_hash)
+        self.ws_sync_ack[websocket] = {
+            "version": version,
+            "hash": digest,
+            "success": success,
+            "error": error,
+            "matched": matched,
+            "timestamp": datetime.now().isoformat(),
+        }
+        if not matched:
+            self.ws_status[websocket] = "unhealthy"
+            logger.warning("同步ACK不匹配: expected=(%s,%s), actual=(%s,%s), success=%s, error=%s", expected_version, expected_hash, version, digest, success, error)
+            return False
+
+        self.ws_status[websocket] = "ready" if websocket in self.ws_to_sandbox else "synced"
+        logger.info("同步ACK成功: user_id=%s, version=%s, status=%s", self.ws_to_user.get(websocket), version, self.ws_status[websocket])
+        return True
+
+    def get_user_status(self, user_id: str) -> dict[str, Any]:
+        """返回用户本地沙箱连接状态，供工具层给出明确错误。"""
+        connections = self.active_connections.get(user_id, [])
+        if not connections:
+            return {"connected": False, "ready": False, "status": "disconnected"}
+        ws = connections[-1]
+        return {
+            "connected": True,
+            "ready": self.ws_status.get(ws) == "ready",
+            "status": self.ws_status.get(ws, "connected"),
+            "sync_target": self.ws_sync_target.get(ws),
+            "sync_ack": self.ws_sync_ack.get(ws),
+            "sandbox_id": self.ws_to_sandbox.get(ws),
+        }
         
     def is_sandbox_registered(self, sandbox_id: str) -> bool:
         """检查沙箱是否已注册"""
@@ -262,7 +354,11 @@ class ConnectionManager:
             "total_connections": sum(len(conns) for conns in self.active_connections.values()),
             "total_sandboxes": len(self.sandbox_to_ws),
             "users": {uid: len(conns) for uid, conns in self.active_connections.items()},
-            "sandboxes": list(self.sandbox_to_ws.keys())
+            "sandboxes": list(self.sandbox_to_ws.keys()),
+            "statuses": {
+                uid: self.get_user_status(uid)
+                for uid in self.active_connections.keys()
+            },
         }
 
 
@@ -367,7 +463,7 @@ async def websocket_local_sandbox(
         # 3. 发送同步数据
         logger.info(f"准备发送同步数据给 user_id={user_id}")
         sync_data = await prepare_sync_data(user_id=user_id)
-        await _send_sync(websocket, sync_data)
+        await _send_sync(websocket, sync_data, user_id)
         logger.info(f"同步数据已发送: {len(sync_data['public_skills'])} skills, {len(sync_data['custom_skills'])} custom skills, {len(sync_data['custom_agents'])} agents")
         
         # 4. 发送欢迎消息
@@ -417,6 +513,20 @@ async def websocket_local_sandbox(
                             logger.info(f"[DIRECT] 沙箱URL注册成功: user_id={user_id}, url={sandbox_url}")
                     else:
                         logger.warning("sandbox_ready 消息缺少 sandbox_id")
+
+                elif msg_type == "sync_ack":
+                    version = message.get("sync_version")
+                    digest = message.get("sync_hash")
+                    success = bool(message.get("success"))
+                    error = message.get("error")
+                    matched = manager.mark_sync_ack(websocket, version, digest, success, error)
+                    await websocket.send_json({
+                        "type": "sync_ack_received",
+                        "sync_version": version,
+                        "matched": matched,
+                        "status": manager.ws_status.get(websocket),
+                        "timestamp": datetime.now().isoformat(),
+                    })
                         
                 elif msg_type == "tool_result":
                     # 工具执行结果
@@ -564,10 +674,11 @@ async def call_local_tool(
         RuntimeError: 用户离线
         TimeoutError: 执行超时
     """
-    websocket = manager.get_connection(user_id)
+    websocket = manager.get_ready_connection(user_id)
     
     if not websocket:
-        raise RuntimeError(f"用户 {user_id} 离线，无法调用本地沙箱")
+        status = manager.get_user_status(user_id)
+        raise RuntimeError(f"本地沙箱未就绪，无法调用工具 {tool_name}: {status}")
     
     # 创建等待请求（线程安全）
     event = await result_manager.create_request(request_id)

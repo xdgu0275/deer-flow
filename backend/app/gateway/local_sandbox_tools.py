@@ -19,6 +19,31 @@ from typing import Any, Callable
 logger = logging.getLogger(__name__)
 
 
+class _GatewayLocalSandboxBridge:
+    def get_user_id(self) -> str | None:
+        return get_user_id()
+
+    def has_local_sandbox(self, user_id: str) -> bool:
+        return has_local_sandbox(user_id)
+
+    def try_local_sandbox_sync(self, user_id: str, tool_name: str, params: dict, timeout: float = 30.0) -> tuple[bool, Any]:
+        return try_local_sandbox_sync(user_id, tool_name, params, timeout)
+
+    def has_any_connection(self) -> bool:
+        try:
+            from app.gateway.routers.ws_local_sandbox import manager
+            return manager.has_any_connection()
+        except Exception:
+            return False
+
+
+try:
+    from deerflow.sandbox.local_sandbox_bridge import register_local_sandbox_bridge
+    register_local_sandbox_bridge(_GatewayLocalSandboxBridge())
+except Exception:
+    logger.debug("Failed to register local sandbox bridge", exc_info=True)
+
+
 def get_user_id() -> str | None:
     """获取当前用户 ID"""
     try:
@@ -29,15 +54,25 @@ def get_user_id() -> str | None:
 
 
 def has_local_sandbox(user_id: str) -> bool:
-    """检查用户是否有本地沙箱连接"""
+    """检查用户是否有 ready 状态的本地沙箱。"""
     try:
         from app.gateway.routers.ws_local_sandbox import manager
-        result = manager.is_connected(user_id)
+        result = manager.is_ready(user_id)
         logger.info(f"has_local_sandbox(user_id={user_id}) = {result}")
         return result
     except Exception as e:
         logger.error(f"has_local_sandbox 异常: {e}")
         return False
+
+
+def get_local_sandbox_status(user_id: str) -> dict:
+    """获取用户本地沙箱状态，用于阻止静默 fallback。"""
+    try:
+        from app.gateway.routers.ws_local_sandbox import manager
+        return manager.get_user_status(user_id)
+    except Exception as e:
+        logger.error(f"get_local_sandbox_status 异常: {e}")
+        return {"connected": False, "ready": False, "status": "unknown", "error": str(e)}
 
 
 def get_sandbox_url(user_id: str) -> str | None:
@@ -262,15 +297,25 @@ async def try_local_sandbox(user_id: str, tool_name: str, params: dict) -> tuple
     Returns:
         (success, result): 是否成功，结果
     """
-    if not user_id or not has_local_sandbox(user_id):
+    if not user_id:
         return False, None
+
+    status = get_local_sandbox_status(user_id)
+    if not status.get("ready"):
+        return True, {
+            "error": (
+                f"本地 Docker 沙箱未就绪，拒绝回退到服务端执行。"
+                f" 当前状态: {status.get('status')}; tool={tool_name}"
+            ),
+            "status": status,
+        }
     
     try:
         result = await execute_on_local_sandbox(user_id, tool_name, params)
         return True, result
     except Exception as e:
-        logger.warning(f"本地沙箱执行失败: {e}")
-        return False, None
+        logger.warning(f"本地沙箱执行失败，拒绝静默回退: {e}")
+        return True, {"error": f"本地 Docker 沙箱执行失败，拒绝回退到服务端执行: {e}"}
 
 
 # ── 主事件循环引用（供同步函数从线程池安全调用）──

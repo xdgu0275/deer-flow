@@ -49,11 +49,11 @@ def is_host_bash_allowed(config=None) -> bool:
     if not uses_local_sandbox_provider(config):
         return True
     
-    # Check if there's a connected Windows client
-    # If yes, commands execute on the client, not on the server host
+    # Check if Gateway registered a local Docker sandbox bridge. If yes, host
+    # bash tool calls are routed to the client instead of the server host.
     try:
-        from app.gateway.local_sandbox_manager import LocalSandboxManager
-        if LocalSandboxManager.has_any_connection():
+        from deerflow.sandbox.local_sandbox_bridge import has_any_connection
+        if has_any_connection():
             return True
     except Exception:
         pass

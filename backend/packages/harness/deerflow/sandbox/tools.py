@@ -1132,8 +1132,9 @@ def is_local_sandbox(runtime: Runtime | None) -> bool:
 def sandbox_from_runtime(runtime: Runtime | None = None) -> Sandbox:
     """Extract sandbox instance from tool runtime.
 
-    DEPRECATED: Use ensure_sandbox_initialized() for lazy initialization support.
-    This function assumes sandbox is already initialized and will raise error if not.
+    GRAVEYARD: 全项目零调用 (2026-07-28 扫描确认)，候选删除。
+    替代方案: ensure_sandbox_initialized()。
+    """
 
     Raises:
         SandboxRuntimeError: If runtime is not available or sandbox state is missing.

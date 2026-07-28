@@ -9,10 +9,8 @@ from deerflow.sandbox.sandbox_provider import SandboxProvider
 
 logger = logging.getLogger(__name__)
 
-# Module-level alias kept for backward compatibility with older callers/tests
-# that reach into ``local_sandbox_provider._singleton`` directly. New code reads
-# the provider instance attributes (``_generic_sandbox`` / ``_thread_sandboxes``)
-# instead.
+# GRAVEYARD: 向后兼容别名，外部零调用者 (2026-07-28 扫描确认)，候选删除。
+# 仅 acquire() / reset() 内部赋值用; 新代码走 _generic_sandbox / _thread_sandboxes。
 _singleton: LocalSandbox | None = None
 
 # Virtual prefixes that must be reserved by the per-thread mappings created in

@@ -128,18 +128,12 @@ async def execute_on_local_sandbox(user_id: str, tool_name: str, params: dict, s
 
 def local_sandbox_tool(tool_name: str, max_retries: int = 2, retry_delay: float = 1.0):
     """
-    装饰器：优先使用本地沙箱执行工具（带重试机制）
+    GRAVEYARD: 定义但零使用 (2026-07-28 扫描确认)，候选删除。
+    实际集成走的是 sandbox/tools.py 中各工具函数手动内联 try_local_sandbox_sync() 模式，
+    与这个装饰器设计是两套独立方案。装饰器本身从未被 @local_sandbox_tool 调用过。
     
-    Args:
-        tool_name: 工具名称
-        max_retries: 最大重试次数（默认2次）
-        retry_delay: 重试延迟（秒，默认1.0秒）
-    
-    用法：
-        @local_sandbox_tool("execute_command", max_retries=2)
-        def bash_tool(runtime, description, command):
-            # 原有逻辑
-            ...
+    原设计: 装饰器拦截工具调用转发本地沙箱（带重试）。
+    实际路径: tools.py 中 bash_tool/read_file_tool 等函数开头手动调用 try_local_sandbox_sync。
     """
     def decorator(func: Callable) -> Callable:
         async def wrapper(*args, **kwargs) -> Any:
